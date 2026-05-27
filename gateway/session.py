@@ -456,7 +456,7 @@ class SessionEntry:
     # Set when a session was created because the previous one expired;
     # consumed once by the message handler to inject a notice into context
     was_auto_reset: bool = False
-    auto_reset_reason: Optional[str] = None  # "idle" or "daily"
+    auto_reset_reason: Optional[str] = None  # "idle", "daily", "context_threshold", or "suspended"
     reset_had_activity: bool = False  # whether the expired session had any messages
 
     # Set by reset_session() when the user explicitly sends /new or /reset.
@@ -791,8 +791,9 @@ class SessionStore:
         """
         Check if a session should be reset based on policy.
         
-        Returns the reset reason ("idle" or "daily") if a reset is needed,
-        or None if the session is still valid.
+        Returns the reset reason ("idle", "daily", "context_threshold", or
+        "suspended") if a reset is needed, or None if the session is still
+        valid.
         
         Sessions with active background processes are never reset.
         """
@@ -806,6 +807,15 @@ class SessionStore:
             session_type=source.chat_type
         )
         
+        # Token/context threshold is orthogonal to time-based modes: even
+        # ``mode: none`` can still ask for fresh sessions once the previous
+        # turn reported a large prompt.  The reset happens on the NEXT user
+        # message so the current turn can finish cleanly, exactly like a
+        # user typing /new before continuing.
+        max_prompt_tokens = getattr(policy, "max_prompt_tokens", 0) or 0
+        if max_prompt_tokens > 0 and entry.last_prompt_tokens >= max_prompt_tokens:
+            return "context_threshold"
+
         if policy.mode == "none":
             return None
         
@@ -906,8 +916,11 @@ class SessionStore:
                     # Session is being auto-reset.
                     was_auto_reset = True
                     auto_reset_reason = reset_reason
-                    # Track whether the expired session had any real conversation
-                    reset_had_activity = entry.total_tokens > 0
+                    # Track whether the expired session had any real conversation.
+                    # Token totals are persisted in SQLite, not on SessionEntry,
+                    # so use last_prompt_tokens as the reliable gateway-side
+                    # activity signal for context-threshold resets.
+                    reset_had_activity = entry.total_tokens > 0 or entry.last_prompt_tokens > 0
                     db_end_session_id = entry.session_id
             else:
                 was_auto_reset = False

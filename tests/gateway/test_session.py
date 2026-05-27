@@ -3,7 +3,7 @@ import json
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig
+from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig, SessionResetPolicy
 from gateway.platforms.base import MessageEvent
 from gateway.session import (
     SessionSource,
@@ -570,6 +570,64 @@ class TestLoadTranscriptDBOnly:
         assert len(result) == 2
         assert result[0]["content"] == "db-q"
         assert result[1]["content"] == "db-a"
+
+
+class TestSessionStoreContextThresholdReset:
+    """Auto-/new behavior when a gateway session grows past a token threshold."""
+
+    def test_prompt_token_threshold_resets_on_next_message_even_with_time_reset_disabled(self, tmp_path):
+        config = GatewayConfig(
+            default_reset_policy=SessionResetPolicy(
+                mode="none",
+                max_prompt_tokens=100,
+            )
+        )
+        with patch("gateway.session.SessionStore._ensure_loaded"):
+            store = SessionStore(sessions_dir=tmp_path, config=config)
+        store._db = None
+        store._loaded = True
+
+        source = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="dm-1",
+            chat_type="dm",
+            user_id="user-1",
+        )
+
+        first = store.get_or_create_session(source)
+        store.update_session(first.session_key, last_prompt_tokens=100)
+
+        second = store.get_or_create_session(source)
+
+        assert second.session_id != first.session_id
+        assert second.was_auto_reset is True
+        assert second.auto_reset_reason == "context_threshold"
+        assert second.reset_had_activity is True
+
+    def test_prompt_token_threshold_does_not_reset_below_threshold(self, tmp_path):
+        config = GatewayConfig(
+            default_reset_policy=SessionResetPolicy(
+                mode="none",
+                max_prompt_tokens=100,
+            )
+        )
+        with patch("gateway.session.SessionStore._ensure_loaded"):
+            store = SessionStore(sessions_dir=tmp_path, config=config)
+        store._db = None
+        store._loaded = True
+
+        source = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="dm-1",
+            chat_type="dm",
+            user_id="user-1",
+        )
+
+        first = store.get_or_create_session(source)
+        store.update_session(first.session_key, last_prompt_tokens=99)
+
+        second = store.get_or_create_session(source)
+        assert second.session_id == first.session_id
 
 
 class TestSessionStoreSwitchSession:

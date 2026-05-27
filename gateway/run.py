@@ -8212,6 +8212,8 @@ class GatewayRunner:
                 context_note = "[System note: The user's previous session was stopped and suspended. This is a fresh conversation with no prior context.]"
             elif reset_reason == "daily":
                 context_note = "[System note: The user's session was automatically reset by the daily schedule. This is a fresh conversation with no prior context.]"
+            elif reset_reason == "context_threshold":
+                context_note = "[System note: The user's previous session reached the configured context/token threshold and was automatically reset. This is a fresh conversation with no prior context.]"
             else:
                 context_note = "[System note: The user's previous session expired due to inactivity. This is a fresh conversation with no prior context.]"
             context_prompt = context_note + "\n\n" + context_prompt
@@ -8241,6 +8243,9 @@ class GatewayRunner:
                             reason_text = "previous session was stopped or interrupted"
                         elif reset_reason == "daily":
                             reason_text = f"daily schedule at {policy.at_hour}:00"
+                        elif reset_reason == "context_threshold":
+                            threshold = getattr(policy, "max_prompt_tokens", 0) or 0
+                            reason_text = f"context threshold reached ({threshold:,} prompt tokens)"
                         else:
                             hours = policy.idle_minutes // 60
                             mins = policy.idle_minutes % 60
