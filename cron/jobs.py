@@ -1102,6 +1102,60 @@ def save_jobs(jobs: List[Dict[str, Any]]):
         _save_jobs_unlocked(jobs)
 
 
+def reconcile_interrupted_recurring_runs() -> list[str]:  # hermes-local-patch: cron-restart-reconcile
+    """Re-arm recurring jobs whose run was interrupted by a gateway restart.
+
+    mark_job_run() sets last_run_at AND next_run_at atomically, so a recurring
+    job whose stored next_run_at is in the FUTURE while compute_next_run(schedule,
+    last_run_at) points to an EARLIER, already-past occurrence can only mean the
+    job dispatched (next_run advanced) but never completed (last_run stale). Re-arm
+    next_run_at to that missed occurrence so the normal tick fires it once. Safe,
+    idempotent (a second call finds expected == next_run and no-ops), and can never
+    double-fire (the tick advances next_run forward on completion). Returns the
+    list of re-armed job ids for logging.
+    """
+    try:
+        with _jobs_lock():
+            jobs = load_jobs()
+            now = _hermes_now()
+            rearmed_ids: list[str] = []
+
+            for job in jobs:
+                try:
+                    schedule = job.get("schedule")
+                    if not isinstance(schedule, dict):
+                        continue
+                    if schedule.get("kind") not in {"cron", "interval"}:
+                        continue
+
+                    job_id = job.get("id")
+                    last_run_at = job.get("last_run_at")
+                    next_run_at = job.get("next_run_at")
+                    if not isinstance(job_id, str) or not last_run_at or not next_run_at:
+                        continue
+
+                    stored_next_run = _ensure_aware(datetime.fromisoformat(next_run_at))
+                    if stored_next_run <= now:
+                        continue
+
+                    expected = compute_next_run(schedule, last_run_at)
+                    if expected is None:
+                        continue
+                    expected_run = _ensure_aware(datetime.fromisoformat(expected))
+                    if expected_run < stored_next_run and expected_run <= now:
+                        job["next_run_at"] = expected
+                        rearmed_ids.append(job_id)
+                except Exception:
+                    continue
+
+            if rearmed_ids:
+                _save_jobs_unlocked(jobs)
+            return rearmed_ids
+    except BaseException:
+        logger.exception("Failed to reconcile interrupted recurring cron runs")
+        return []
+
+
 def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
     """Normalize and validate a cron job workdir.
 

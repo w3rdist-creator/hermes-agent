@@ -1166,6 +1166,11 @@ MEDIA_DELIVERY_SAFE_ROOTS = (
     _HERMES_HOME / "video_cache",
     _HERMES_HOME / "document_cache",
     _HERMES_HOME / "browser_screenshots",
+    # Reports are intentional outbound artifacts. Cron ATTACH directives apply
+    # their own stricter reports-only containment check before entering the media
+    # pipeline, and this root keeps the live adapter's second validation pass from
+    # dropping valid report files in strict mode.
+    _HERMES_HOME / "reports",
     # Canonical cache layout — listed alongside the legacy *_cache dirs so
     # generated artifacts deliver on installs that have both (#31733).
     _HERMES_HOME / "cache" / "images",

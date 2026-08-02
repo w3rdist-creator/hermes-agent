@@ -1312,6 +1312,60 @@ def _resolve_delivery_target(job: dict) -> Optional[dict]:
 # via should_send_media_as_audio() so Telegram-specific rules stay in one place.
 _VIDEO_EXTS = frozenset({'.mp4', '.mov', '.avi', '.mkv', '.webm', '.3gp'})
 _IMAGE_EXTS = frozenset({'.jpg', '.jpeg', '.png', '.webp', '.gif'})
+_ATTACH_LINE_RE = re.compile(r"^ATTACH: (.+)$")
+
+
+def _extract_report_attachments(content: str) -> tuple[list[tuple[str, bool]], str]:
+    """Extract whole-line ATTACH directives confined to HERMES_HOME/reports.
+
+    Relative paths resolve from the reports directory. Absolute and ``~`` paths
+    are accepted only when their fully-resolved target remains under that root.
+    Matching directive lines are removed even when the file is missing or unsafe,
+    so a host filesystem path never leaks into the delivered Discord message.
+    """
+    reports_root = (_get_hermes_home() / "reports").resolve()
+    attachments: list[tuple[str, bool]] = []
+    cleaned_lines: list[str] = []
+
+    for line in content.splitlines(keepends=True):
+        candidate_line = line.rstrip("\r\n")
+        match = _ATTACH_LINE_RE.fullmatch(candidate_line)
+        if not match:
+            cleaned_lines.append(line)
+            continue
+
+        raw_path = match.group(1).strip()
+        if len(raw_path) >= 2 and raw_path[0] == raw_path[-1] and raw_path[0] in {'"', "'", "`"}:
+            raw_path = raw_path[1:-1].strip()
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = reports_root / candidate
+
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(reports_root)
+            if not resolved.is_file():
+                raise ValueError("attachment is not a regular file")
+        except (OSError, RuntimeError, ValueError):
+            logger.warning("Skipping missing or unsafe ATTACH directive")
+            continue
+
+        attachments.append((str(resolved), False))
+
+    cleaned = "".join(cleaned_lines).strip()
+    return attachments, cleaned
+
+
+def _dedupe_media_files(media_files: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+    """Deduplicate attachment paths while preserving their first-seen order."""
+    seen: set[str] = set()
+    deduped: list[tuple[str, bool]] = []
+    for path, is_voice in media_files:
+        if path in seen:
+            continue
+        seen.add(path)
+        deduped.append((path, is_voice))
+    return deduped
 
 
 def _send_media_via_adapter(
@@ -1497,7 +1551,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
     if wrap_response:
         task_name = job.get("name", job["id"])
         job_id = job.get("id", "")
-        delivery_content = (
+        wrapped_delivery_content = (
             f"Cronjob Response: {task_name}\n"
             f"(job_id: {job_id})\n"
             f"-------------\n\n"
@@ -1505,12 +1559,12 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
             f"To stop or manage this job, send me a new message (e.g. \"stop reminder {task_name}\")."
         )
     else:
-        delivery_content = content
+        wrapped_delivery_content = content
 
-    # Extract MEDIA: tags so attachments are forwarded as files, not raw text
+    # Discord cron deliveries are intentionally clean: only the job response body
+    # reaches the channel. The persisted cron output is saved before this function
+    # is called and remains unchanged; other platforms keep the configured wrapper.
     from gateway.platforms.base import BasePlatformAdapter
-    media_files, cleaned_delivery_content = BasePlatformAdapter.extract_media(delivery_content)
-    media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
 
     # Resolve the delivery-mirror gate ONCE (default off). When on, each
     # successful delivery is also appended to the target chat's gateway session
@@ -1538,6 +1592,19 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         platform_name = target["platform"]
         chat_id = target["chat_id"]
         thread_id = target.get("thread_id")
+
+        target_delivery_content = (
+            content if platform_name.lower() == "discord" else wrapped_delivery_content
+        )
+        media_files, cleaned_delivery_content = BasePlatformAdapter.extract_media(
+            target_delivery_content
+        )
+        media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+        if platform_name.lower() == "discord":
+            report_files, cleaned_delivery_content = _extract_report_attachments(
+                cleaned_delivery_content
+            )
+            media_files = _dedupe_media_files(media_files + report_files)
 
         # Diagnostic: log thread_id for topic-aware delivery debugging
         origin = _resolve_origin(job) or {}
@@ -2429,6 +2496,138 @@ def _parse_wake_gate(script_output: str) -> bool:
     return gate.get("wakeAgent", True) is not False
 
 
+# hermes-local-patch: cron-skill-digest (2026-07-02, tokenomics directive Tier 1 B).
+# Cron jobs used to inline every listed skill's ENTIRE SKILL.md into the opening
+# user message — measured at ~102K chars per cron message (64 messages/week),
+# then replayed on every subsequent API call of the session. Instead, inline the
+# intro plus the sections most relevant to the job's own prompt (whole sections,
+# never mid-section cuts) up to a per-skill budget, and list omitted sections
+# with read_file pointers so the agent can fetch exactly what it lacks.
+# Kill switch: set `cron: {skill_inline_budget: 0}` in config.yaml to restore
+# full inlining. Small skills (<= budget) pass through byte-identical.
+_CRON_SKILL_INLINE_BUDGET_DEFAULT = 12_000
+_DIGEST_STOPWORDS = frozenset(
+    "the a an and or of to in for with on at by is are be as this that it its "
+    "from use your you when what how not all any can may will do does".split()
+)
+_HEADING_RE = re.compile(r"^#{1,3} \S")
+
+
+def _cron_skill_inline_budget() -> int:
+    try:
+        from hermes_cli.config import cfg_get, load_config
+        return int(cfg_get(load_config(), "cron", "skill_inline_budget",
+                           default=_CRON_SKILL_INLINE_BUDGET_DEFAULT))
+    except Exception:
+        return _CRON_SKILL_INLINE_BUDGET_DEFAULT
+
+
+def _digest_tokens(text: str) -> set:
+    return {
+        w for w in re.findall(r"[a-z0-9][a-z0-9_-]{2,}", (text or "").lower())
+        if w not in _DIGEST_STOPWORDS
+    }
+
+
+def _digest_skill_for_cron(
+    skill_name: str,
+    content: str,
+    job_prompt: str,
+    skill_dir: Optional[str] = None,
+) -> str:
+    """Relevance-select whole sections of a big skill for cron inlining."""
+    budget = _cron_skill_inline_budget()
+    if budget <= 0 or not content or len(content) <= budget:
+        return content
+
+    lines = content.splitlines()
+    sections: list[tuple[Optional[str], str]] = []
+    cur_head: Optional[str] = None
+    cur: list[str] = []
+    for ln in lines:
+        if _HEADING_RE.match(ln):
+            sections.append((cur_head, "\n".join(cur)))
+            cur_head, cur = ln, [ln]
+        else:
+            cur.append(ln)
+    sections.append((cur_head, "\n".join(cur)))
+
+    intro = sections[0][1] if sections and sections[0][0] is None else ""
+    body = [s for s in sections if s[0] is not None]
+    if not body:  # no heading structure — plain truncation with pointer
+        return (
+            content[:budget]
+            + f"\n\n[Skill '{skill_name}' truncated at {budget} of {len(content)} chars "
+            "for this scheduled run; use skill_view for more.]"
+        )
+
+    prompt_tokens = _digest_tokens(job_prompt) | _digest_tokens(skill_name.replace("-", " "))
+
+    def _score(head: str, text: str) -> int:
+        sec_tokens = _digest_tokens(head) | _digest_tokens(text[:2000])
+        overlap = len(prompt_tokens & sec_tokens)
+        boost = 2 if re.search(r"workflow|rule|important|must|usage|convention", head.lower()) else 0
+        return overlap + boost
+
+    ranked = sorted(
+        ((_score(h, t), -i, i) for i, (h, t) in enumerate(body)),
+        reverse=True,
+    )
+    kept: set = set()
+    used = len(intro)
+    for _sc, _tie, i in ranked:
+        sec_len = len(body[i][1])
+        if used + sec_len > budget:
+            continue
+        kept.add(i)
+        used += sec_len
+    if not kept:  # every section bigger than budget — keep top-ranked, truncated
+        top = ranked[0][2]
+        head, text = body[top]
+        return (
+            intro + "\n" + text[: max(budget - len(intro), 2000)]
+            + f"\n\n[Section truncated; skill '{skill_name}' has "
+            f"{len(body)} sections totalling {len(content)} chars.]"
+        )
+
+    omitted = [(i, body[i][0]) for i in range(len(body)) if i not in kept]
+    out_parts = [intro] if intro.strip() else []
+    out_parts.extend(body[i][1] for i in sorted(kept))
+    if omitted:
+        skill_md = f"{skill_dir}/SKILL.md" if skill_dir else None
+        raw_lines: list[str] = []
+        if skill_md:
+            try:
+                raw_lines = Path(skill_md).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                raw_lines = []
+        toc_rows = []
+        for i, head in omitted:
+            title = head.lstrip("#").strip()
+            line_no = next(
+                (n + 1 for n, rl in enumerate(raw_lines) if rl.strip() == head.strip()),
+                None,
+            )
+            loc = f" — read_file offset={line_no}" if line_no else ""
+            toc_rows.append(f"- {title} ({len(body[i][1])} chars{loc})")
+        # Headings that exist in the raw file but never reached `content`
+        # (upstream skill_view cap truncated the tail) — index them too so
+        # the agent knows the full surface of the skill.
+        seen_heads = {h.strip() for h, _ in [(b[0], None) for b in body] if h}
+        for n, rl in enumerate(raw_lines):
+            if _HEADING_RE.match(rl) and rl.strip() not in seen_heads:
+                toc_rows.append(f"- {rl.lstrip('#').strip()} — read_file offset={n + 1}")
+        pointer = (
+            f"\n\n## Omitted sections of skill '{skill_name}' (context-budgeted for this scheduled run)\n"
+            "The sections above were selected as most relevant to this job. "
+            "These were omitted; if one is needed, fetch it"
+            + (f" via read_file on {skill_md}" if skill_md else " via skill_view")
+            + ":\n" + "\n".join(toc_rows)
+        )
+        out_parts.append(pointer)
+    return "\n\n".join(p for p in out_parts if p)
+
+
 def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
     """Build the effective prompt for a cron job, optionally loading one or more skills first.
 
@@ -2610,13 +2809,24 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
             logger.debug("Cron job: failed to bump skill usage for '%s'", skill_name, exc_info=True)
 
         content = str(loaded.get("content") or "").strip()
+        # hermes-local-patch: cron-skill-digest — bound what gets inlined.
+        digested = _digest_skill_for_cron(
+            skill_name, content, user_prompt,
+            skill_dir=str(loaded.get("skill_dir") or "") or None,
+        )
+        was_digested = len(digested) < len(content)
         if parts:
             parts.append("")
         parts.extend(
             [
-                f'[IMPORTANT: The user has invoked the "{skill_name}" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]',
+                f'[IMPORTANT: The user has invoked the "{skill_name}" skill, indicating they want you to follow its instructions. '
+                + (
+                    "The sections most relevant to this scheduled job are loaded below; an omitted-sections index at the end tells you how to fetch the rest if needed.]"
+                    if was_digested
+                    else "The full skill content is loaded below.]"
+                ),
                 "",
-                content,
+                digested,
             ]
         )
 

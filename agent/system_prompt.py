@@ -318,11 +318,27 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
             )
         except Exception:
             _compact_cats = frozenset()
-        skills_prompt = _r.build_skills_system_prompt(
-            available_tools=agent.valid_tool_names,
-            available_toolsets=avail_toolsets,
-            compact_categories=_compact_cats or None,
-        )
+        # hermes-local-patch: compact-skill-catalog-level-0 (2026-07-11).
+        # Preserve every category scope and skill name while omitting the
+        # always-replayed descriptions. Skill loading remains unchanged.
+        # A long-running gateway can briefly have this lazily imported module
+        # alongside an older cached prompt_builder; fall back to its full index
+        # until restart instead of breaking new sessions during that window.
+        try:
+            skills_prompt = _r.build_skills_system_prompt(
+                available_tools=agent.valid_tool_names,
+                available_toolsets=avail_toolsets,
+                compact_categories=_compact_cats or None,
+                compact_all=True,
+            )
+        except TypeError as exc:
+            if "compact_all" not in str(exc):
+                raise
+            skills_prompt = _r.build_skills_system_prompt(
+                available_tools=agent.valid_tool_names,
+                available_toolsets=avail_toolsets,
+                compact_categories=_compact_cats or None,
+            )
     else:
         skills_prompt = ""
     if skills_prompt:
@@ -567,8 +583,12 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
 
     # Surface context-file truncation warnings through the normal agent status
     # channel so gateway/CLI users see them in chat instead of only in logs.
+    # Lightweight test/integration stubs may not implement the status channel;
+    # draining still prevents stale warnings leaking into later prompt builds.
+    emit_status = getattr(agent, "_emit_status", None)
     for warning in drain_truncation_warnings():
-        agent._emit_status(warning)
+        if callable(emit_status):
+            emit_status(warning)
 
     return joined
 

@@ -738,8 +738,26 @@ def cronjob(
             )
 
         if normalized == "list":
-            jobs = [_format_job(job) for job in list_jobs(include_disabled=include_disabled)]
-            return json.dumps({"success": True, "count": len(jobs), "jobs": jobs}, indent=2)
+            # hermes-local-patch: compact-cron-list (reapplied 2026-07-02; original 2026-06-23).
+            # Full _format_job() x ~46 jobs pretty-printed was ~69K chars of context per
+            # list call. Return essentials-only in compact JSON; full detail via action="view".
+            _always_keys = ("job_id", "name", "skill", "skills", "prompt_preview")
+            _optional_keys = (
+                "schedule", "repeat", "deliver", "next_run_at", "last_run_at",
+                "last_status", "enabled", "state", "script", "no_agent",
+            )
+            jobs = []
+            for job in list_jobs(include_disabled=include_disabled):
+                full = _format_job(job)
+                slim = {k: full.get(k) for k in _always_keys}
+                slim.update({k: full[k] for k in _optional_keys if full.get(k) is not None})
+                if full.get("last_delivery_error"):
+                    slim["last_delivery_error"] = full["last_delivery_error"]
+                jobs.append(slim)
+            return json.dumps(
+                {"success": True, "count": len(jobs), "detail_hint": "use action='view' with job_id for full config", "jobs": jobs},
+                separators=(",", ":"),
+            )
 
         if not job_id:
             return tool_error(f"job_id is required for action '{normalized}'", success=False)

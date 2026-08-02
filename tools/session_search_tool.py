@@ -235,26 +235,48 @@ def _order_for_recall(raw_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     )
 
 
+# hermes-local-patch: session-search-cap (2026-07-02).
+# Recalled sessions can contain individual messages of 50-100K chars (big tool
+# outputs, cron context blobs). Bound individual messages and the final payload.
+_MSG_CONTENT_CLAMP = 1_500
+_TOOL_CALLS_CLAMP = 600
+_OUTPUT_BACKSTOP_CHARS = 32_000
+
+
+def _clamp_text(text: Any, limit: int, msg_id: Any = None) -> Any:
+    if not isinstance(text, str) or len(text) <= limit:
+        return text
+    # Keep the returned string itself within the caller's cap. Truncation
+    # metadata on shaped messages carries the original length.
+    return text[: max(0, limit - 1)] + "…"
+
+
+def _bound_session_search_output(text: str) -> str:
+    """Raw backstop in case a single response still exceeds the cap."""
+    if not isinstance(text, str) or len(text) <= _OUTPUT_BACKSTOP_CHARS:
+        return text
+    head = int(_OUTPUT_BACKSTOP_CHARS * 0.75)
+    tail = _OUTPUT_BACKSTOP_CHARS - head
+    return (
+        text[:head]
+        + f"\n…[TRUNCATED by session_search guard: {len(text)} chars total, limit {_OUTPUT_BACKSTOP_CHARS}. "
+        "JSON may be cut mid-structure. Narrow with limit=/role_filter=, or scroll a specific "
+        "session via session_id + around_message_id.]…\n"
+        + text[-tail:]
+    )
+
+
 def _shape_message(
     m: Dict[str, Any],
     anchor_id: Optional[int] = None,
     max_content_len: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Slim a message row for the tool response. Keeps content even if empty.
-
-    When *max_content_len* is set, ``content`` is truncated to that many
-    characters and ``content_truncated`` / ``original_content_chars`` metadata
-    is added so callers know the payload was bounded.
-    """
+    """Slim and bound one message while preserving truncation metadata."""
     raw_content = m.get("content")
-    if max_content_len and raw_content and len(raw_content) > max_content_len:
-        content = raw_content[:max_content_len] + "…"
-        truncated = True
-        original_chars = len(raw_content)
-    else:
-        content = raw_content
-        truncated = False
-        original_chars = None
+    content_limit = max_content_len or _MSG_CONTENT_CLAMP
+    content = _clamp_text(raw_content, content_limit, m.get("id"))
+    truncated = isinstance(raw_content, str) and len(raw_content) > content_limit
+    original_chars = len(raw_content) if isinstance(raw_content, str) and truncated else None
     entry = {
         "id": m.get("id"),
         "role": m.get("role"),
@@ -264,7 +286,7 @@ def _shape_message(
     if m.get("tool_name"):
         entry["tool_name"] = m.get("tool_name")
     if m.get("tool_calls"):
-        entry["tool_calls"] = m.get("tool_calls")
+        entry["tool_calls"] = _clamp_text(m.get("tool_calls"), _TOOL_CALLS_CLAMP, m.get("id")) if isinstance(m.get("tool_calls"), str) else m.get("tool_calls")
     if m.get("tool_call_id"):
         entry["tool_call_id"] = m.get("tool_call_id")
     if anchor_id is not None and m.get("id") == anchor_id:
@@ -852,6 +874,29 @@ def session_search(
     ``@session:<profile>/<id>`` link). Scroll wins over read/discovery when an
     anchor is set — the agent has asked for a specific slice.
     """
+    # hermes-local-patch: session-search-cap — bound the response (see _clamp_text above).
+    return _bound_session_search_output(
+        _session_search_impl(
+            query=query, role_filter=role_filter, limit=limit, db=db,
+            current_session_id=current_session_id, session_id=session_id,
+            around_message_id=around_message_id, window=window, sort=sort,
+            profile=profile,
+        )
+    )
+
+
+def _session_search_impl(
+    query: str = "",
+    role_filter: str = None,
+    limit: int = 3,
+    db=None,
+    current_session_id: str = None,
+    session_id: str = None,
+    around_message_id: int = None,
+    window: int = 5,
+    sort: str = None,
+    profile: str = None,
+) -> str:
     if db is None:
         try:
             from hermes_state import SessionDB

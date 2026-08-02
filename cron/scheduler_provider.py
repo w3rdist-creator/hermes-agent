@@ -188,6 +188,7 @@ class InProcessCronScheduler(CronScheduler):
         from cron.jobs import (
             clear_ticker_error,
             record_ticker_error,
+            reconcile_interrupted_recurring_runs,
             record_ticker_heartbeat,
         )
 
@@ -222,6 +223,18 @@ class InProcessCronScheduler(CronScheduler):
         # Heartbeat once before the first sleep so `hermes cron status` sees a
         # live ticker immediately after startup, not only after the first tick.
         record_ticker_heartbeat()
+        # hermes-local-patch: cron-restart-reconcile
+        try:
+            rearmed_ids = reconcile_interrupted_recurring_runs()
+            if rearmed_ids:
+                logger.info(
+                    "Re-armed interrupted recurring cron job(s): %s",
+                    ", ".join(rearmed_ids),
+                )
+        except BaseException as e:
+            logger.error(
+                "Cron restart reconciliation failed: %s", e, exc_info=True
+            )
         while not stop_event.is_set():
             ok = False
             try:
