@@ -1181,6 +1181,9 @@ MEDIA_DELIVERY_SAFE_ROOTS = (
     _HERMES_HOME / "video_cache",
     _HERMES_HOME / "document_cache",
     _HERMES_HOME / "browser_screenshots",
+    # Cron ATTACH directives apply a stricter reports-only containment check
+    # before entering the generic media-delivery pipeline.
+    _HERMES_HOME / "reports",
     # Canonical cache layout — listed alongside the legacy *_cache dirs so
     # generated artifacts deliver on installs that have both (#31733).
     _HERMES_HOME / "cache" / "images",

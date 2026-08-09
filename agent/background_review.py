@@ -735,6 +735,17 @@ def _run_review_in_thread(
             # -> codex_responses downgrade is applied inside the resolver.
             _rt = _resolve_review_runtime(agent)
             _routed = bool(_rt.get("routed"))
+            # hermes-local-patch: bg-review-spawn-log (2026-07-02).
+            # INFO-level spawn record so weekly spawn counts and serving model
+            # are auditable from agent.log (baseline metric #5 was uncountable
+            # at debug level). Grep key: "background review spawn:".
+            logger.info(
+                "background review spawn: session=%s routed=%s provider=%s model=%s snapshot_msgs=%d",
+                getattr(agent, "session_id", "?"), _routed,
+                _rt.get("provider") or agent.provider,
+                _rt.get("model") or agent.model,
+                len(messages_snapshot),
+            )
             # skip_memory=True keeps the review fork from
             # touching external memory plugins (honcho, mem0,
             # supermemory, etc.).  Without it, the fork's

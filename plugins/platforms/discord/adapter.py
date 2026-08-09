@@ -57,6 +57,56 @@ def _format_discord_markdown_link(label: str, url: str) -> str:
     return f"[{escaped_label}](<{escaped_url}>)"
 
 
+# Connection-establishment failures that are safe to retry on send. Scoped
+# deliberately to errors that happen BEFORE any bytes reach Discord (DNS,
+# connect refused/reset), so a retry can never double-post a message that
+# actually went through. Timeouts and 5xx are excluded for that reason — an
+# ambiguous "maybe delivered" must not be retried.
+_TRANSIENT_SEND_ERROR_TYPES = (
+    "ClientConnectorError",
+    "ClientConnectorDNSError",
+    "ClientConnectorCertificateError",
+    "ClientOSError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "ServerDisconnectedError",
+    "GatewayNotFound",
+    "gaierror",
+)
+
+_TRANSIENT_SEND_ERROR_MARKERS = (
+    "cannot connect to host",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "getaddrinfo failed",
+    "connection reset by peer",
+    "server disconnected",
+)
+
+
+def _is_transient_send_error(exc: BaseException) -> bool:
+    """True for connection-establishment errors that are safe to retry on send.
+
+    Cron reports were being dropped on brief daily DNS hiccups
+    ("Cannot connect to host discord.com:443 ... nodename nor servname")
+    because the Discord adapter — unlike telegram/slack/feishu/photon — had
+    no network retry around channel.send(). Walks the exception cause chain
+    because aiohttp wraps the underlying socket.gaierror.
+    """
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in _TRANSIENT_SEND_ERROR_TYPES:
+            return True
+        msg = str(cur).lower()
+        if any(marker in msg for marker in _TRANSIENT_SEND_ERROR_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class _Snowflake:
     """Minimal object exposing ``.id`` — satisfies discord.py's Snowflake
     protocol for ``channel.history(before=...)`` without constructing a
@@ -3124,34 +3174,52 @@ class DiscordAdapter(BasePlatformAdapter):
                     chunk_reference = reference
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
-                try:
-                    msg = await channel.send(
-                        content=chunk,
-                        reference=chunk_reference,
-                    )
-                except Exception as e:
-                    err_text = str(e)
-                    if (
-                        chunk_reference is not None
-                        and (
-                            (
-                                "error code: 50035" in err_text
-                                and "Cannot reply to a system message" in err_text
+                msg = None
+                for _send_attempt in range(3):
+                    try:
+                        try:
+                            msg = await channel.send(
+                                content=chunk,
+                                reference=chunk_reference,
                             )
-                            or "error code: 10008" in err_text
-                        )
-                    ):
-                        logger.warning(
-                            "[%s] Reply target %s rejected the reply reference; retrying send without reply reference",
-                            self.name,
-                            reply_to,
-                        )
-                        reference = None
-                        msg = await channel.send(
-                            content=chunk,
-                            reference=None,
-                        )
-                    else:
+                        except Exception as e:
+                            err_text = str(e)
+                            if (
+                                chunk_reference is not None
+                                and (
+                                    (
+                                        "error code: 50035" in err_text
+                                        and "Cannot reply to a system message" in err_text
+                                    )
+                                    or "error code: 10008" in err_text
+                                )
+                            ):
+                                logger.warning(
+                                    "[%s] Reply target %s rejected the reply reference; retrying send without reply reference",
+                                    self.name,
+                                    reply_to,
+                                )
+                                reference = None
+                                chunk_reference = None
+                                msg = await channel.send(
+                                    content=chunk,
+                                    reference=None,
+                                )
+                            else:
+                                raise
+                        break
+                    except Exception as e:
+                        if _is_transient_send_error(e) and _send_attempt < 2:
+                            wait = 2 ** _send_attempt
+                            logger.warning(
+                                "[%s] Network error on Discord send (attempt %d/3), retrying in %ds: %s",
+                                self.name,
+                                _send_attempt + 1,
+                                wait,
+                                e,
+                            )
+                            await asyncio.sleep(wait)
+                            continue
                         raise
                 message_ids.append(str(msg.id))
 

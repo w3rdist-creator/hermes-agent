@@ -2639,6 +2639,11 @@ def _warn_paid_lane_once(model: str) -> None:
 
 
 def _try_openrouter(explicit_api_key: str = None, model: str = None) -> Tuple[Optional[OpenAI], Optional[str]]:
+    # hermes-local-patch: operator routing doctrine forbids OpenRouter.
+    # Keep this fail-closed even when credentials or explicit arguments exist.
+    logger.debug("Auxiliary client: OpenRouter denied by routing doctrine")
+    return None, None
+
     free_only, cfg_model = _aux_openrouter_settings()
     or_model = model or cfg_model
     if free_only and not _is_free_model(or_model):

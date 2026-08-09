@@ -163,6 +163,32 @@ def _skills_dir() -> Path:
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
 
+
+def _bound_skill_view_content(text: str) -> str:
+    """hermes-local-patch: skill-view-cap (reapplied 2026-07-02; original 2026-06-23).
+
+    Cap skill_view content at file_read_max_chars so pathological reference
+    files (observed 277K-1MB) cannot balloon session context. Normal skills
+    pass through untouched. Reapply after `hermes update` overwrites this file.
+    """
+    if not isinstance(text, str):
+        return text
+    try:
+        # cfg_get takes the config DICT first — the old bare-key call returned
+        # None and silently pinned the cap to the 100K fallback (fixed 2026-07-02).
+        from hermes_cli.config import load_config
+        limit = int(cfg_get(load_config(), "file_read_max_chars", default=100_000) or 100_000)
+    except Exception:
+        limit = 100_000
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return (
+        text[:limit]
+        + f"\n\n[TRUNCATED by skill_view guard: content was {len(text)} chars, "
+        f"limit {limit}. For more, read the specific linked file via "
+        "skill_view(name, file_path=...) or read_file on the skill directory.]"
+    )
+
 # Platform identifiers for the 'platforms' frontmatter field.
 # Maps user-friendly names to sys.platform prefixes.
 _PLATFORM_MAP = {
@@ -1026,7 +1052,7 @@ def _serve_plugin_skill(
         {
             "success": True,
             "name": f"{namespace}:{bare}",
-            "content": f"{banner}{rendered_content}" if banner else rendered_content,
+            "content": _bound_skill_view_content(f"{banner}{rendered_content}" if banner else rendered_content),
             "description": description,
             "linked_files": _plugin_skill_linked_files(skill_md.parent),
             "readiness_status": SkillReadinessStatus.AVAILABLE.value,
@@ -1492,7 +1518,7 @@ def skill_view(
                     "success": True,
                     "name": name,
                     "file": file_path,
-                    "content": content,
+                    "content": _bound_skill_view_content(content),
                     "file_type": target_file.suffix,
                     # Internal: absolute source path for the repeat-view dedup
                     # fingerprint (mtime+size change detection).
@@ -1734,7 +1760,7 @@ def skill_view(
             "description": frontmatter.get("description", ""),
             "tags": tags,
             "related_skills": related_skills,
-            "content": rendered_content,
+            "content": _bound_skill_view_content(rendered_content),
             "path": rel_path,
             "skill_dir": str(skill_dir) if skill_dir else None,
             "org_provenance": org_provenance,
