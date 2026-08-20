@@ -1394,7 +1394,12 @@ def _create_quick_snapshot_locked(
     snap_dir = root / snap_id
     staging_dir = root / f".{snap_id}.{os.getpid()}.partial"
     shutil.rmtree(staging_dir, ignore_errors=True)
-    staging_dir.mkdir(parents=True, exist_ok=False)
+    staging_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
+    # Quick snapshots contain config.yaml, .env, and auth.json.  Even when
+    # individual secret files retain mode 0600, the snapshot directory itself
+    # must not expose its inventory to other local users.  chmod is explicit
+    # because mkdir's requested mode is still filtered by the process umask.
+    staging_dir.chmod(0o700)
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
 
     manifest: Dict[str, int] = {}  # rel_path -> file size

@@ -33,6 +33,16 @@ from agent.usage_pricing import (
 )
 
 
+def _is_report_timestamp(value: Any, cutoff: float, ceiling: float) -> bool:
+    """Return whether a stored timestamp is safe and inside the report window."""
+    try:
+        ts = float(value)
+        datetime.fromtimestamp(ts)
+    except (OverflowError, OSError, TypeError, ValueError):
+        return False
+    return cutoff <= ts <= ceiling
+
+
 def _fmt_est_cost(est_cost: float) -> str:
     """Format an aggregate estimated cost via the shared cost-label helper.
 
@@ -159,6 +169,15 @@ class InsightsEngine:
 
         # Gather raw data
         sessions = self._get_sessions(cutoff, source)
+        # SQL naturally admits absurd future values (``started_at >= cutoff``).
+        # Exclude malformed/import-corrupted rows before any date formatting or
+        # activity aggregation. A one-day ceiling tolerates modest clock skew.
+        ceiling = time.time() + 86400
+        sessions = [
+            s
+            for s in sessions
+            if _is_report_timestamp(s.get("started_at"), cutoff, ceiling)
+        ]
         tool_usage = self._get_tool_usage(cutoff, source)
         skill_usage = self._get_skill_usage(cutoff, source)
         message_stats = self._get_message_stats(cutoff, source)
@@ -857,7 +876,12 @@ class InsightsEngine:
             ts = s.get("started_at")
             if not ts:
                 continue
-            dt = datetime.fromtimestamp(ts)
+            try:
+                dt = datetime.fromtimestamp(ts)
+            except (OverflowError, OSError, TypeError, ValueError):
+                # Historical/imported rows can carry malformed timestamps.
+                # One bad row should not prevent the rest of the report.
+                continue
             day_counts[dt.weekday()] += 1
             hour_counts[dt.hour] += 1
             daily_counts[dt.strftime("%Y-%m-%d")] += 1

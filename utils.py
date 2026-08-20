@@ -861,8 +861,14 @@ def base_url_hostname(base_url: str) -> str:
     raw = (base_url or "").strip()
     if not raw:
         return ""
-    parsed = urlparse(raw if "://" in raw else f"//{raw}")
-    return (parsed.hostname or "").lower().rstrip(".")
+    try:
+        parsed = urlparse(raw if "://" in raw else f"//{raw}")
+        return (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        # Historical usage/session rows may contain malformed bracketed hosts.
+        # Treat them as unknown endpoints rather than crashing reports or
+        # provider-routing checks that only need a best-effort hostname.
+        return ""
 
 
 # ─── Model Capability Detection ──────────────────────────────────────────────

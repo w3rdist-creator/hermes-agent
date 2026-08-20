@@ -9,6 +9,7 @@ from agent.insights import (
     InsightsEngine,
     _estimate_cost,
     _bar_chart,
+    _is_report_timestamp,
 )
 from agent.usage_pricing import (
     format_duration_compact as _format_duration,
@@ -363,6 +364,18 @@ class TestInsightsPopulated:
         assert activity["busiest_day"] is not None
         assert activity["busiest_hour"] is not None
 
+    def test_activity_patterns_skip_out_of_range_timestamps(self, populated_db):
+        engine = InsightsEngine(populated_db)
+        activity = engine._compute_activity_patterns(
+            [{"started_at": 1_700_000_000}, {"started_at": 10**30}]
+        )
+
+        assert activity["active_days"] == 1
+
+    def test_report_timestamp_rejects_corrupt_future_value(self):
+        now = time.time()
+        assert _is_report_timestamp(now, now - 60, now + 60)
+        assert not _is_report_timestamp(10**30, now - 60, now + 60)
 
 
 

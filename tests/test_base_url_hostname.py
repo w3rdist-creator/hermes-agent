@@ -19,6 +19,12 @@ def test_empty_returns_empty_string():
     assert base_url_hostname(None) == ""  # type: ignore[arg-type]
 
 
+def test_malformed_bracketed_host_returns_empty_string():
+    """Historical usage rows must not crash reports on a malformed base URL."""
+    assert base_url_hostname("http://[not-an-ipv6]/v1") == ""
+    assert base_url_hostname("http://[::1/v1") == ""
+
+
 def test_plain_host_without_scheme():
     assert base_url_hostname("api.openai.com") == "api.openai.com"
     assert base_url_hostname("api.openai.com/v1") == "api.openai.com"

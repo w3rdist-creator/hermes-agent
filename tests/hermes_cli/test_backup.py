@@ -1280,6 +1280,19 @@ class TestQuickSnapshot:
         assert "skipping state.db" in out.lower() or "skipping snapshot prune" in out.lower()
 
 
+def test_quick_snapshot_directory_is_private(tmp_path):
+    from hermes_cli.backup import create_quick_snapshot
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text("model: test\n")
+
+    snap_id = create_quick_snapshot(hermes_home=hermes_home)
+    snap_dir = hermes_home / "state-snapshots" / snap_id
+
+    assert snap_dir.stat().st_mode & 0o777 == 0o700
+
+
 class TestQuickSnapshotProjectsKanban:
     """Regression for #52889: projects.db / kanban.db must survive an upgrade.
 

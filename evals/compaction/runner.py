@@ -216,8 +216,16 @@ def generate_questions(messages, n: int, cache_path: Path) -> list:
     return questions
 
 
+def question_cache_key(messages, cap_tokens: int, question_count: int) -> str:
+    """Bind cached questions to the exact transcript slice and rubric size."""
+    cache_basis = json.dumps(messages, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(
+        f"cap={cap_tokens};n={question_count};".encode() + cache_basis.encode()
+    ).hexdigest()[:12]
+
+
 def run_policy(name: str, spec: dict, messages, questions, out_dir: Path,
-               with_recovery: bool = False) -> dict:
+               with_recovery: bool = False, output_label: str | None = None) -> dict:
     from agent.context_compressor import ContextCompressor
 
     before = copy.deepcopy(messages)
@@ -277,9 +285,11 @@ def run_policy(name: str, spec: dict, messages, questions, out_dir: Path,
         results.append(entry)
 
     scored = [r["score"] for r in results]
-    label = f"{name}+recovery" if with_recovery else name
+    policy_label = f"{name}+recovery" if with_recovery else name
+    label = output_label or policy_label
     summary = {
-        "policy": label,
+        "policy": policy_label,
+        "run": label,
         "before_tokens": total_tokens(before),
         "after_tokens": total_tokens(compressed),
         "after_msgs": len(compressed),
@@ -296,16 +306,27 @@ def run_policy(name: str, spec: dict, messages, questions, out_dir: Path,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--transcript", required=True)
-    ap.add_argument("--cap-tokens", type=int, default=500_000)
+    ap.add_argument("--cap-tokens", type=int, default=200_000)
     ap.add_argument("--policies", default="current,tail25k,codex_style")
     ap.add_argument("--questions", type=int, default=15)
+    ap.add_argument(
+        "--fresh-trials", type=int, default=1,
+        help="repeat each policy with a fresh compressor/LLM evaluation (max 5)",
+    )
     ap.add_argument("--out", required=True)
     ap.add_argument("--also-uncompacted", action="store_true")
     args = ap.parse_args()
 
+    if not 1 <= args.questions <= 25:
+        ap.error("--questions must be between 1 and 25")
+    if not 1 <= args.fresh_trials <= 5:
+        ap.error("--fresh-trials must be between 1 and 5")
+    if args.cap_tokens <= 0:
+        ap.error("--cap-tokens must be positive")
+
     messages = load_transcript(args.transcript, cap_tokens=args.cap_tokens)
     out_dir = Path(args.out)
-    tid = hashlib.md5(args.transcript.encode()).hexdigest()[:10]
+    tid = question_cache_key(messages, args.cap_tokens, args.questions)
     qcache = out_dir / f"questions-{tid}.json"
     questions = generate_questions(messages, args.questions, qcache)
     print(f"{len(questions)} questions ready ({qcache})")
@@ -343,10 +364,15 @@ def main():
         base = name[:-len("+recovery")] if with_recovery else name
         if base not in POLICIES:
             print(f"unknown policy {base}, skipping"); continue
-        s = run_policy(base, POLICIES[base], messages, questions, out_dir,
-                       with_recovery=with_recovery)
-        summaries.append(s)
-        print(json.dumps(s, indent=1))
+        for trial in range(1, args.fresh_trials + 1):
+            policy_label = f"{name}-trial{trial}" if args.fresh_trials > 1 else name
+            s = run_policy(
+                base, POLICIES[base], messages, questions, out_dir,
+                with_recovery=with_recovery, output_label=policy_label,
+            )
+            s["trial"] = trial
+            summaries.append(s)
+            print(json.dumps(s, indent=1))
 
     (out_dir / "scorecard.json").write_text(json.dumps(summaries, indent=1), encoding="utf-8")
     print(f"\nscorecard -> {out_dir}/scorecard.json")

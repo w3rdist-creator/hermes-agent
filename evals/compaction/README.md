@@ -19,11 +19,19 @@ Measures what context compaction actually costs in *recall*, not just tokens.
 # from repo root, venv active
 python evals/compaction/runner.py \
     --transcript /path/to/lineage.json \
+    --cap-tokens 200000 \
     --policies current,aggressive,floor10k \
     --questions 15 \
+    --fresh-trials 2 \
     --out evals/compaction/results/run1
 python evals/compaction/report.py evals/compaction/results/run1
 ```
+
+`--fresh-trials` rebuilds the compressor and reruns the LLM evaluation for
+each trial (bounded to 1–5). Question sets are cached by transcript content,
+token cap, and question count, so trials share one rubric without stale
+questions leaking across a different 200K slice. `--questions` is bounded to
+1–25; the default context cap is 200,000 tokens.
 
 Transcripts are NOT committed (they contain real session data). Point
 `--transcript` at a local file. See `fixtures.py` for the expected shape and
